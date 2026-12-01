@@ -92,7 +92,7 @@ where
     reclaimers: usize,
     buffer_pool_size: usize,
     blob_index_size: usize,
-    submit_queue_size_threshold: usize,
+    submit_queue_size_threshold: Option<usize>,
     clean_block_threshold: usize,
     eviction_pickers: Vec<Box<dyn EvictionPicker>>,
     admission_filter: StorageFilter,
@@ -146,9 +146,9 @@ where
             recover_concurrency: 8,
             flushers: 1,
             reclaimers: 1,
-            buffer_pool_size: 16 * 1024 * 1024,            // 16 MiB
-            blob_index_size: 4 * 1024,                     // 4 KiB
-            submit_queue_size_threshold: 16 * 1024 * 1024, // 16 MiB
+            buffer_pool_size: 16 * 1024 * 1024, // 16 MiB
+            blob_index_size: 4 * 1024,          // 4 KiB
+            submit_queue_size_threshold: None,
             clean_block_threshold: 1,
             eviction_pickers: vec![Box::new(InvalidRatioPicker::new(0.8)), Box::<FifoPicker>::default()],
             admission_filter: StorageFilter::new(),
@@ -253,9 +253,9 @@ where
     /// Entries that do not fit within the remaining budget, including any single entry larger than the
     /// threshold, are ignored.
     ///
-    /// Default: 16 MiB.
+    /// Default: `buffer_pool_size * 2`.
     pub fn with_submit_queue_size_threshold(mut self, submit_queue_size_threshold: usize) -> Self {
-        self.submit_queue_size_threshold = submit_queue_size_threshold;
+        self.submit_queue_size_threshold = Some(submit_queue_size_threshold);
         self
     }
 
@@ -436,6 +436,9 @@ where
         }
 
         let admission_filter = self.admission_filter.with_condition(IoThrottle);
+        let submit_queue_size_threshold = self
+            .submit_queue_size_threshold
+            .unwrap_or_else(|| self.buffer_pool_size.saturating_mul(2));
 
         let inner = BlockEngineInner {
             admission_filter,
@@ -443,7 +446,7 @@ where
             indexer,
             block_manager,
             flushers,
-            remaining_write_bytes: Arc::new(AtomicUsize::new(self.submit_queue_size_threshold)),
+            remaining_write_bytes: Arc::new(AtomicUsize::new(submit_queue_size_threshold)),
             sequence,
             _spawner: runtime,
             active: AtomicBool::new(true),
@@ -987,6 +990,50 @@ mod tests {
         assert!(engine.load(hash).await.unwrap().is_miss());
     }
 
+    #[tokio::test]
+    async fn test_submit_queue_size_threshold_default_scales_with_buffer_pool_size() {
+        let build_engine = |config: BlockEngineConfig<u64, Vec<u8>, TestProperties>| async move {
+            Box::new(config)
+                .build(EngineBuildContext {
+                    io_engine_config: PsyncIoEngineConfig::new().boxed(),
+                    metrics: Arc::new(Metrics::noop()),
+                    spawner: Spawner::current(),
+                    recover_mode: RecoverMode::None,
+                    compression: Compression::None,
+                })
+                .await
+                .unwrap()
+        };
+
+        let dir1 = tempfile::tempdir().unwrap();
+        let device1 = FsDeviceBuilder::new(dir1.path())
+            .with_capacity(256 * KB)
+            .build()
+            .unwrap();
+        let engine1 = build_engine(
+            BlockEngineConfig::new(device1)
+                .with_block_size(64 * KB)
+                .with_buffer_pool_size(128 * KB),
+        )
+        .await;
+        assert_eq!(engine1.inner.remaining_write_bytes.load(Ordering::Relaxed), 256 * KB);
+
+        // Explicit threshold overrides the derived default regardless of builder call order.
+        let dir2 = tempfile::tempdir().unwrap();
+        let device2 = FsDeviceBuilder::new(dir2.path())
+            .with_capacity(256 * KB)
+            .build()
+            .unwrap();
+        let engine2 = build_engine(
+            BlockEngineConfig::new(device2)
+                .with_block_size(64 * KB)
+                .with_submit_queue_size_threshold(32 * KB)
+                .with_buffer_pool_size(128 * KB),
+        )
+        .await;
+        assert_eq!(engine2.inner.remaining_write_bytes.load(Ordering::Relaxed), 32 * KB);
+    }
+
     fn cache_for_test() -> Cache<u64, Vec<u8>, ModHasher, TestProperties> {
         CacheBuilder::new(10)
             .with_shards(1)
@@ -1024,7 +1071,7 @@ mod tests {
             enable_tombstone_log: false,
             buffer_pool_size: 16 * 1024 * 1024,
             blob_index_size: 4 * 1024,
-            submit_queue_size_threshold: 16 * 1024 * 1024 * 2,
+            submit_queue_size_threshold: None,
             flush_switch: Switch::default(),
             load_holder: Holder::default(),
             marker: PhantomData,
@@ -1066,7 +1113,7 @@ mod tests {
             enable_tombstone_log: true,
             buffer_pool_size: 16 * 1024 * 1024,
             blob_index_size: 4 * 1024,
-            submit_queue_size_threshold: 16 * 1024 * 1024 * 2,
+            submit_queue_size_threshold: None,
             flush_switch: Switch::default(),
             load_holder: Holder::default(),
             marker: PhantomData,
