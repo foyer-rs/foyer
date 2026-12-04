@@ -22,15 +22,15 @@ test-redis = ["dep:opendal-service-redis"]
 foyer-common = { workspace = true }
 foyer-storage = { workspace = true }
 futures-util = { workspace = true }
-opendal-core = { version = "=0.59.1", default-features = false }
-opendal-service-redis = { version = "=0.59.1", optional = true }
+opendal-core = { version = "=0.59.5", default-features = false }
+opendal-service-redis = { version = "=0.59.5", optional = true }
 parking_lot = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }
 foyer = { workspace = true }
-opendal-service-fs = { version = "=0.59.1" }
+opendal-service-fs = { version = "=0.59.5" }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 
