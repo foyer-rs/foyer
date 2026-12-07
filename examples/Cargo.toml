@@ -36,8 +36,8 @@ equivalent = { workspace = true }
 fastrace = { workspace = true }
 fastrace-opentelemetry = { workspace = true, optional = true }
 foyer = { workspace = true, features = ["runtime-tokio"] }
-opendal-core = { version = "=0.59.1", default-features = false, optional = true }
-opendal-service-fs = { version = "=0.59.1", optional = true }
+opendal-core = { version = "=0.59.5", default-features = false, optional = true }
+opendal-service-fs = { version = "=0.59.5", optional = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, default-features = false, features = [
   "server",
