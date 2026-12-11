@@ -15,7 +15,7 @@
 use std::{
     collections::VecDeque,
     fmt::Debug,
-    future::{Future, poll_fn},
+    future::{Future, IntoFuture, poll_fn},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -34,7 +34,7 @@ use foyer_common::{
     error::{Error, Result},
     metrics::Metrics,
     properties::Properties,
-    spawn::Spawner,
+    spawn::{SpawnHandle, Spawner},
 };
 use futures_core::future::BoxFuture;
 use futures_util::{
@@ -163,6 +163,17 @@ where
     metrics: Arc<Metrics>,
 }
 
+pub struct FlusherTask {
+    shutdown: Option<oneshot::Sender<()>>,
+    pub join: SpawnHandle<()>,
+}
+
+impl FlusherTask {
+    pub fn shutdown(&mut self) {
+        self.shutdown.take();
+    }
+}
+
 impl<K, V, P> Clone for Flusher<K, V, P>
 where
     K: StorageKey,
@@ -204,7 +215,7 @@ where
         metrics: Arc<Metrics>,
         spawner: &Spawner,
         #[cfg(any(test, feature = "test_utils"))] flush_switch: Switch,
-    ) -> Result<()> {
+    ) -> FlusherTask {
         let id = self.id;
         let io_buffer_size = bits::align_down(PAGE, io_buffer_size);
         assert!(io_buffer_size > 0);
@@ -247,13 +258,17 @@ where
             flush_switch,
         };
 
-        spawner.spawn(async move {
-            if let Err(e) = runner.run().await {
+        let (shutdown, stop) = oneshot::channel();
+        let join = spawner.spawn(async move {
+            if let Err(e) = runner.run(stop).await {
                 tracing::error!(id, "[flusher]: flusher exit with error: {e}");
             }
         });
 
-        Ok(())
+        FlusherTask {
+            shutdown: Some(shutdown),
+            join,
+        }
     }
 
     pub fn submit(&self, submission: Submission<K, V, P>) {
@@ -355,8 +370,10 @@ where
         })
     }
 
-    pub async fn run(mut self) -> Result<()> {
+    pub async fn run(mut self, shutdown: oneshot::Receiver<()>) -> Result<()> {
         let mut rx = self.rx.take().unwrap();
+        let mut shutdown = shutdown.into_future();
+        let mut stopping = false;
 
         loop {
             while let Ok(submission) = rx.try_recv() {
@@ -399,7 +416,7 @@ where
 
             tokio::select! {
                 biased;
-                IoTaskCtx { handle, waiters, init, io_slice, tombstone_infos } = self.next_io_task_finish() => {
+                IoTaskCtx { handle, waiters, init, io_slice, tombstone_infos } = self.next_io_task_finish(), if !self.io_tasks.is_empty() => {
                     if let Some(handle) = handle {
                         self.current_block_handle = handle;
                     }
@@ -407,7 +424,10 @@ where
                     // `try_into_io_buffer` must return `Some(..)` here.
                     self.rotate_buffer = io_slice.try_into_io_slice_mut();
                 }
-                Ok(submission) = rx.recv() => {
+                _ = &mut shutdown, if !stopping => {
+                    stopping = true;
+                }
+                Ok(submission) = rx.recv(), if !stopping => {
                     self.recv(submission);
                 }
                 // Graceful shutdown.
