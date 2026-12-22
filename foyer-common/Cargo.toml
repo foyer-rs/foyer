@@ -12,10 +12,6 @@ license.workspace = true
 readme.workspace = true
 exclude.workspace = true
 
-[package.metadata.cargo-udeps.ignore]
-# Only used in benches and with `serde` feature enabled.
-development = ["criterion", "serde_bytes"]
-
 [features]
 default = ["tokio/runtime-tokio"]
 serde = ["dep:serde", "dep:bincode"]
