@@ -198,4 +198,48 @@ mod tests {
             .unwrap();
         test_read_write(engine, device.as_ref()).await;
     }
+
+    async fn test_read_past_eof(engine: Arc<dyn IoEngine>, path: impl AsRef<Path>) {
+        let device = build_test_file_device(&path).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(4 * KIB as u64)
+            .unwrap();
+
+        let buf = Box::new(IoSliceMut::new(16 * KIB));
+        let (_, res) = engine.read(buf, device.partition(0).as_ref(), 0).await;
+        assert!(res.is_err());
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_io_engine_read_past_eof() {
+        let dir = tempdir().unwrap();
+
+        #[cfg(not(madsim))]
+        #[cfg(target_os = "linux")]
+        {
+            let engine = UringIoEngineConfig::new()
+                .boxed()
+                .build(IoEngineBuildContext {
+                    spawner: Spawner::current(),
+                })
+                .await
+                .unwrap();
+            test_read_past_eof(engine, dir.path().join("test_file_uring")).await;
+        }
+
+        #[cfg(target_family = "unix")]
+        {
+            let engine = PsyncIoEngineConfig::new()
+                .boxed()
+                .build(IoEngineBuildContext {
+                    spawner: Spawner::current(),
+                })
+                .await
+                .unwrap();
+            test_read_past_eof(engine, dir.path().join("test_file_psync")).await;
+        }
+    }
 }
