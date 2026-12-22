@@ -162,7 +162,7 @@ where
             });
         }
 
-        #[cfg(feature = "test_utils")]
+        #[cfg(any(test, feature = "test_utils"))]
         if self.inner.load_throttle_switch.is_throttled() {
             self.inner.metrics.storage_throttled.increase(1);
             self.inner
@@ -297,7 +297,7 @@ where
     }
 
     /// Get the load throttle switch for the disk cache.
-    #[cfg(feature = "test_utils")]
+    #[cfg(any(test, feature = "test_utils"))]
     pub fn load_throttle_switch(&self) -> &LoadThrottleSwitch {
         &self.inner.load_throttle_switch
     }
