@@ -283,11 +283,10 @@ struct UringIoEngineShard {
 impl UringIoEngineShard {
     fn push(&mut self, ctx: Box<UringIoCtx>) {
         let fd = Fd(ctx.addr.file.0);
+        let len = u32::try_from(ctx.rbuf.len).unwrap_or(u32::MAX);
         let sqe = match ctx.io_type {
-            UringIoType::Read => opcode::Read::new(fd, ctx.rbuf.ptr, ctx.rbuf.len as _)
-                .offset(ctx.addr.offset)
-                .build(),
-            UringIoType::Write => opcode::Write::new(fd, ctx.rbuf.ptr, ctx.rbuf.len as _)
+            UringIoType::Read => opcode::Read::new(fd, ctx.rbuf.ptr, len).offset(ctx.addr.offset).build(),
+            UringIoType::Write => opcode::Write::new(fd, ctx.rbuf.ptr, len)
                 .offset(ctx.addr.offset)
                 .build(),
         };
@@ -364,7 +363,7 @@ impl UringIoEngineShard {
                 }
 
                 if res < 0 {
-                    let err = Error::raw_os_io_error(res);
+                    let err = Error::raw_os_io_error(-res);
                     let _ = ctx.tx.send(Err(err));
                 } else if res == 0 && ctx.rbuf.len > 0 {
                     // No progress can be made. Report the same errors as `read_exact_at` and `write_all_at`.

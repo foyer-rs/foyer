@@ -199,6 +199,7 @@ mod tests {
         test_read_write(engine, device.as_ref()).await;
     }
 
+    #[cfg(target_family = "unix")]
     async fn test_read_past_eof(engine: Arc<dyn IoEngine>, path: impl AsRef<Path>) {
         let device = build_test_file_device(&path).unwrap();
         std::fs::OpenOptions::new()
@@ -208,11 +209,16 @@ mod tests {
             .set_len(4 * KIB as u64)
             .unwrap();
 
-        let buf = Box::new(IoSliceMut::new(16 * KIB));
-        let (_, res) = engine.read(buf, device.partition(0).as_ref(), 0).await;
-        assert!(res.is_err());
+        for offset in [0, 4 * KIB as u64] {
+            let buf = Box::new(IoSliceMut::new(16 * KIB));
+            let (_, res) = engine.read(buf, device.partition(0).as_ref(), offset).await;
+            let err = res.unwrap_err();
+            let io_err = err.downcast_ref::<std::io::Error>().unwrap();
+            assert_eq!(io_err.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
     }
 
+    #[cfg(target_family = "unix")]
     #[test_log::test(tokio::test)]
     async fn test_io_engine_read_past_eof() {
         let dir = tempdir().unwrap();
@@ -230,16 +236,13 @@ mod tests {
             test_read_past_eof(engine, dir.path().join("test_file_uring")).await;
         }
 
-        #[cfg(target_family = "unix")]
-        {
-            let engine = PsyncIoEngineConfig::new()
-                .boxed()
-                .build(IoEngineBuildContext {
-                    spawner: Spawner::current(),
-                })
-                .await
-                .unwrap();
-            test_read_past_eof(engine, dir.path().join("test_file_psync")).await;
-        }
+        let engine = PsyncIoEngineConfig::new()
+            .boxed()
+            .build(IoEngineBuildContext {
+                spawner: Spawner::current(),
+            })
+            .await
+            .unwrap();
+        test_read_past_eof(engine, dir.path().join("test_file_psync")).await;
     }
 }
