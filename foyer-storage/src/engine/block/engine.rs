@@ -598,9 +598,15 @@ where
         }
 
         let flusher = &self.inner.flushers[piece.hash() as usize % self.inner.flushers.len()];
-        let Some(entry) = WriteEntry::try_new(piece, estimated_size, &self.inner.remaining_write_bytes) else {
-            self.inner.metrics.storage_queue_channel_overflow.increase(1);
-            return;
+        let entry = match WriteEntry::try_new(piece, estimated_size, &self.inner.remaining_write_bytes) {
+            Ok(entry) => entry,
+            Err(piece) => {
+                self.inner.metrics.storage_queue_channel_overflow.increase(1);
+                // Invalidate the older version before releasing the keeper reference, otherwise it becomes readable
+                // again.
+                self.delete(piece.hash());
+                return;
+            }
         };
 
         let sequence = self.inner.sequence.fetch_add(1, Ordering::Relaxed);
@@ -1291,6 +1297,78 @@ mod tests {
             store.load(memory.hash(&3)).await.unwrap().kv(),
             Some((3, vec![3; 3 * KB]))
         );
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_rejected_overwrite_invalidates_old_disk_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = cache_for_test();
+        let keeper = crate::keeper::Keeper::new(1);
+        let device = FsDeviceBuilder::new(dir.path())
+            .with_capacity(256 * KB)
+            .build()
+            .unwrap();
+        let store = Box::new(
+            BlockEngineConfig::new(device)
+                .with_block_size(64 * KB)
+                .with_buffer_pool_size(16 * KB)
+                .with_submit_queue_size_threshold(48 * KB),
+        )
+        .build(EngineBuildContext {
+            io_engine_config: PsyncIoEngineConfig::new().boxed(),
+            metrics: Arc::new(Metrics::noop()),
+            spawner: Spawner::current(),
+            recover_mode: RecoverMode::None,
+            compression: Compression::None,
+        })
+        .await
+        .unwrap();
+        let enqueue = |key: u64, value: Vec<u8>| {
+            let estimated_size = EntrySerializer::estimated_size(&key, &value);
+            let piece = keeper.insert(memory.insert(key, value).piece());
+            store.enqueue(piece, estimated_size);
+        };
+        let load = |key: u64| {
+            let load = store.load(memory.hash(&key));
+            async move { load.await.unwrap().kv().map(|(_, value)| value[0]) }
+        };
+
+        let v0 = vec![0; 3 * KB];
+        let v2 = vec![2; 3 * KB];
+        // Fits the submit queue, but not the flush buffer.
+        let buffer_overflow = vec![1; 20 * KB];
+        // Does not fit the submit queue.
+        let queue_overflow = vec![1; 64 * KB];
+
+        enqueue(0, v0.clone());
+        for (key, v1) in [(1, buffer_overflow), (2, queue_overflow)] {
+            // The old version is already on disk.
+            enqueue(key, v0.clone());
+            store.wait().await;
+            assert_eq!(load(key).await, Some(0));
+            enqueue(key, v1.clone());
+            store.wait().await;
+            assert_eq!(load(key).await, None);
+
+            // The old version is still buffered.
+            store.hold_flush();
+            enqueue(key, v0.clone());
+            enqueue(key, v1.clone());
+            store.unhold_flush();
+            store.wait().await;
+            assert_eq!(load(key).await, None);
+
+            // A newer version is accepted after the rejection.
+            store.hold_flush();
+            enqueue(key, v1);
+            enqueue(key, v2.clone());
+            store.unhold_flush();
+            store.wait().await;
+            assert_eq!(load(key).await, Some(2));
+        }
+
+        // Other entries are not affected.
+        assert_eq!(load(0).await, Some(0));
     }
 
     #[test_log::test(tokio::test)]
