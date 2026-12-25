@@ -281,7 +281,24 @@ struct UringIoEngineShard {
 }
 
 impl UringIoEngineShard {
+    fn push(&mut self, ctx: Box<UringIoCtx>) {
+        let fd = Fd(ctx.addr.file.0);
+        let len = u32::try_from(ctx.rbuf.len).unwrap_or(u32::MAX);
+        let sqe = match ctx.io_type {
+            UringIoType::Read => opcode::Read::new(fd, ctx.rbuf.ptr, len).offset(ctx.addr.offset).build(),
+            UringIoType::Write => opcode::Write::new(fd, ctx.rbuf.ptr, len)
+                .offset(ctx.addr.offset)
+                .build(),
+        };
+        let data = Box::into_raw(ctx) as u64;
+        let sqe = sqe.user_data(data);
+        unsafe { self.uring.submission().push(&sqe).unwrap() }
+    }
+
     fn run(mut self) {
+        // I/Os that transferred only a part of their buffer and need to be submitted again for the rest.
+        let mut partial = vec![];
+
         loop {
             'prepare: loop {
                 if self.read_inflight + self.write_inflight >= self.io_depth {
@@ -315,26 +332,11 @@ impl UringIoEngineShard {
                     None => break 'prepare,
                 };
 
-                let ctx = Box::new(ctx);
-
-                let fd = Fd(ctx.addr.file.0);
-                let sqe = match ctx.io_type {
-                    UringIoType::Read => {
-                        self.read_inflight += 1;
-                        opcode::Read::new(fd, ctx.rbuf.ptr, ctx.rbuf.len as _)
-                            .offset(ctx.addr.offset)
-                            .build()
-                    }
-                    UringIoType::Write => {
-                        self.write_inflight += 1;
-                        opcode::Write::new(fd, ctx.rbuf.ptr, ctx.rbuf.len as _)
-                            .offset(ctx.addr.offset)
-                            .build()
-                    }
-                };
-                let data = Box::into_raw(ctx) as u64;
-                let sqe = sqe.user_data(data);
-                unsafe { self.uring.submission().push(&sqe).unwrap() }
+                match ctx.io_type {
+                    UringIoType::Read => self.read_inflight += 1,
+                    UringIoType::Write => self.write_inflight += 1,
+                }
+                self.push(Box::new(ctx));
             }
 
             if self.read_inflight + self.write_inflight > 0 {
@@ -343,23 +345,43 @@ impl UringIoEngineShard {
 
             for cqe in self.uring.completion() {
                 let data = cqe.user_data();
-                let ctx = unsafe { Box::from_raw(data as *mut UringIoCtx) };
+                let mut ctx = unsafe { Box::from_raw(data as *mut UringIoCtx) };
+                let res = cqe.result();
+
+                if res > 0 && (res as usize) < ctx.rbuf.len {
+                    let transferred = res as usize;
+                    ctx.rbuf.ptr = unsafe { ctx.rbuf.ptr.add(transferred) };
+                    ctx.rbuf.len -= transferred;
+                    ctx.addr.offset += transferred as u64;
+                    partial.push(ctx);
+                    continue;
+                }
 
                 match ctx.io_type {
                     UringIoType::Read => self.read_inflight -= 1,
                     UringIoType::Write => self.write_inflight -= 1,
                 }
 
-                let res = cqe.result();
                 if res < 0 {
-                    let err = Error::raw_os_io_error(res);
+                    let err = Error::raw_os_io_error(-res);
                     let _ = ctx.tx.send(Err(err));
+                } else if res == 0 && ctx.rbuf.len > 0 {
+                    // No progress can be made. Report the same errors as `read_exact_at` and `write_all_at`.
+                    let kind = match ctx.io_type {
+                        UringIoType::Read => std::io::ErrorKind::UnexpectedEof,
+                        UringIoType::Write => std::io::ErrorKind::WriteZero,
+                    };
+                    let _ = ctx.tx.send(Err(Error::io_error(kind.into())));
                 } else {
                     let _ = ctx.tx.send(Ok(()));
                 }
 
                 #[cfg(feature = "tracing")]
                 drop(ctx.span);
+            }
+
+            for ctx in partial.drain(..) {
+                self.push(ctx);
             }
         }
     }
