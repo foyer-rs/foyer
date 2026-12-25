@@ -86,13 +86,21 @@ impl<K, V, P> WriteEntry<K, V, P>
 where
     K: StorageKey,
 {
-    pub fn try_new(piece: PieceRef<K, V, P>, estimated_size: usize, remaining: &Arc<AtomicUsize>) -> Option<Self> {
-        remaining
+    /// Reserve the byte budget for the piece, or give the piece back if the budget is not enough.
+    pub fn try_new(
+        piece: PieceRef<K, V, P>,
+        estimated_size: usize,
+        remaining: &Arc<AtomicUsize>,
+    ) -> std::result::Result<Self, PieceRef<K, V, P>> {
+        if remaining
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
                 bytes.checked_sub(estimated_size)
             })
-            .ok()?;
-        Some(Self {
+            .is_err()
+        {
+            return Err(piece);
+        }
+        Ok(Self {
             piece,
             charge: EntryCharge {
                 bytes: estimated_size,
@@ -446,6 +454,18 @@ where
                 );
                 if enqueued {
                     self.piece_refs.push(entry);
+                } else {
+                    // The dropped entry may have superseded an older version. Invalidate the older version before
+                    // releasing the keeper reference, otherwise it becomes readable again.
+                    let hash = piece.hash();
+                    let stats = self.indexer.insert_tombstone(hash, sequence).map(|addr| InvalidStats {
+                        block: addr.block,
+                        size: bits::align_up(PAGE, addr.len as usize),
+                    });
+                    self.tombstone_infos.push(TombstoneInfo {
+                        tombstone: Tombstone { hash, sequence },
+                        stats,
+                    });
                 }
                 report(enqueued);
             }
@@ -689,7 +709,7 @@ mod tests {
 
         // An oversized entry is rejected even when the entire budget is available.
         let entry = keeper.insert(memory.insert(0, 0).piece());
-        assert!(WriteEntry::try_new(entry, 17, &remaining).is_none());
+        assert!(WriteEntry::try_new(entry, 17, &remaining).is_err());
         assert_eq!(remaining.load(Ordering::Relaxed), 16);
         assert!(keeper.get(memory.hash(&0), &0).is_none());
 
