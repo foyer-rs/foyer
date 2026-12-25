@@ -15,7 +15,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CACHE_KEY_SUFFIX: 20260518
-  CARGO_UDEPS_KEY_SUFFIX: 20260518
 
 jobs:
   misc-check:
@@ -78,45 +77,6 @@ jobs:
           toolchain: stable
       - name: Run cargo machete
         uses: bnjbvr/cargo-machete@main
-
-  rust-udeps:
-    name: rust udeps test
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - name: Install rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly
-      - name: Cache Cargo home
-        uses: actions/cache@v4
-        id: cache
-        with:
-          path: |
-            ~/.cargo/bin/
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ env.CARGO_UDEPS_KEY_SUFFIX }}-rust-udeps
-      - name: Install NASM for aws-lc-rs on Windows
-        if: runner.os == 'Windows'
-        uses: ilammy/setup-nasm@v1
-      - name: Install ninja-build tool for aws-lc-fips-sys on Windows
-        if: runner.os == 'Windows'
-        uses: seanmiddleditch/gha-setup-ninja@v5
-      - name: Install cargo-udeps
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          cargo install cargo-udeps --locked
-      - name: Unused Dependencies Check
-        env:
-          RUSTFLAGS: "--cfg tokio_unstable -Awarnings"
-        run: |
-          cargo udeps --all-targets
 
   rust-ffmt-check:
     name: rust ffmt check
