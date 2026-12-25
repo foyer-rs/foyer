@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{sync::Arc, time::Instant};
+use std::{io::Write, sync::Arc, time::Instant};
 
 use bytes::{Buf, BufMut};
 use foyer_common::{
@@ -127,6 +127,9 @@ impl BlobIndex {
 
     pub fn reset(&mut self) {
         self.count = 0;
+        // The whole index page is written with each blob: start every blob from
+        // zeros, so no byte past the last index carries an earlier blob's data.
+        self.bytes.fill(0);
     }
 }
 
@@ -148,6 +151,33 @@ impl BlobIndexReader {
             .map(BlobEntryIndex::read)
             .collect();
         Some(indices)
+    }
+}
+
+/// A writer into a byte slice that records how far it wrote, so the bytes of an
+/// entry that is then rejected can be cleared. Short writes match `&mut [u8]`'s
+/// `Write`: a full slice returns `Ok(0)`, which `write_all` turns into `WriteZero`.
+struct SliceWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl<'a> SliceWriter<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+}
+
+impl Write for SliceWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let n = data.len().min(self.buf.len() - self.pos);
+        self.buf[self.pos..self.pos + n].copy_from_slice(&data[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -208,13 +238,17 @@ impl Buffer {
 
         let ser = Instant::now();
 
-        let info = match EntrySerializer::serialize(key, value, compression, &mut buf[EntryHeader::serialized_len()..])
-        {
+        let mut writer = SliceWriter::new(&mut buf[EntryHeader::serialized_len()..]);
+        let res = EntrySerializer::serialize(key, value, compression, &mut writer);
+        let touched = writer.pos;
+        let info = match res {
             Ok(info) => info,
             Err(e) => {
                 if e.kind() != ErrorKind::BufferSizeLimit {
                     tracing::warn!(?e, "[blob writer]: serialize entry kv error");
                 }
+                // A rejected entry leaves no bytes behind in the buffer.
+                buf[EntryHeader::serialized_len()..EntryHeader::serialized_len() + touched].fill(0);
                 return false;
             }
         };
@@ -240,8 +274,14 @@ impl Buffer {
         let aligned = bits::align_up(PAGE, len);
 
         if aligned > self.max_entry_size {
+            // A rejected entry leaves no bytes behind in the buffer.
+            buf[..len].fill(0);
             return false;
         }
+
+        // The alignment padding is written to disk with the entry: zero it, so it
+        // never carries an earlier entry's bytes from a reused buffer.
+        buf[len..aligned].fill(0);
 
         let info = BufferEntryInfo {
             hash,
@@ -272,6 +312,8 @@ impl Buffer {
         }
 
         buf[..slice.len()].copy_from_slice(slice);
+        // Zero the alignment padding, as in `push`.
+        buf[len..aligned].fill(0);
 
         let info = BufferEntryInfo {
             hash,
@@ -721,6 +763,70 @@ mod tests {
                 ]
             }
         );
+    }
+
+    #[test_log::test]
+    fn test_raw_is_zeroed() {
+        let bytes = IoSliceMut::new(4 * PAGE);
+        assert!(bytes.iter().all(|b| *b == 0));
+    }
+
+    #[test_log::test]
+    fn test_padding_and_rejected_entry_bytes_are_zeroed() {
+        const BATCH_SIZE: usize = 64 * KB;
+        const MAX_ENTRY_SIZE: usize = 12 * KB;
+        const STALE: u8 = 0xAB;
+
+        // A reused buffer: every byte holds an earlier batch's data.
+        let mut bytes = IoSliceMut::new(BATCH_SIZE);
+        bytes.fill(STALE);
+        let mut buffer = Buffer::new(bytes, MAX_ENTRY_SIZE, Arc::new(Metrics::noop()));
+
+        // Serialized, then rejected (24K aligned > 12K limit): nothing of it may stay. It
+        // reaches past the accepted entries below, so a leftover byte would be visible.
+        assert!(!buffer.push(&9u64, &vec![9u8; 20 * KB], 9, Compression::None, 9));
+        // Sizes that never end on a page boundary.
+        assert!(buffer.push(&1u64, &vec![1u8; 3 * KB], 1, Compression::None, 1));
+        assert!(buffer.push(&2u64, &vec![2u8; 5 * KB + 7], 2, Compression::None, 2));
+        assert!(buffer.push_slice(&[3u8; 1234], 3, 3));
+
+        let (buf, infos) = buffer.finish();
+        for info in &infos {
+            assert!(info.len < info.aligned());
+            assert!(
+                buf[info.offset + info.len..info.offset + info.aligned()]
+                    .iter()
+                    .all(|b| *b == 0),
+                "padding of {info:?} must be zero"
+            );
+        }
+        let written = infos.last().map(|info| info.offset + info.aligned()).unwrap();
+        assert!(
+            buf[written..].iter().all(|b| *b != 9),
+            "the rejected entry's bytes must not remain in the buffer"
+        );
+    }
+
+    #[test_log::test]
+    fn test_blob_index_tail_is_zeroed_on_reset() {
+        let mut bytes = IoSliceMut::new(PAGE);
+        bytes.fill(0xAB);
+        let mut bi = BlobIndex::new(bytes);
+        bi.reset();
+        let index = |i: u64| BlobEntryIndex {
+            hash: i,
+            sequence: i,
+            offset: i as u32,
+            len: i as u32,
+        };
+        (1..=3).for_each(|i| bi.write(&index(i)));
+        bi.seal();
+        bi.reset();
+        bi.write(&index(4));
+        let sealed = bi.seal();
+        let used = BlobIndex::INDEX_OFFSET + BlobEntryIndex::serialized_len();
+        assert!(sealed[used..].iter().all(|b| *b == 0));
+        assert_eq!(BlobIndexReader::read(&sealed).unwrap(), vec![index(4)]);
     }
 
     #[test_log::test]

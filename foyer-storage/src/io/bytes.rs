@@ -57,14 +57,14 @@ unsafe impl Sync for Raw {}
 impl Raw {
     /// Allocate an 4K-aligned [`Raw`] with **AT LEAST** `capacity` bytes.
     ///
-    /// # Safety
-    ///
-    /// The returned buffer contains uninitialized memory. Callers must initialize
-    /// the memory before reading from it to avoid undefined behavior.
+    /// The returned buffer is zeroed. I/O buffers are written to disk in whole
+    /// pages, and bytes no entry covers (alignment padding, the unused tail of a
+    /// blob index) must not carry whatever the allocator handed back: freed
+    /// memory of the process.
     pub fn new(capacity: usize) -> Self {
         let capacity = bits::align_up(PAGE, capacity);
         let layout = unsafe { Layout::from_size_align_unchecked(capacity, PAGE) };
-        let nonnull = match Global.allocate(layout) {
+        let nonnull = match Global.allocate_zeroed(layout) {
             Ok(nonnull) => nonnull,
             Err(_) => handle_alloc_error(layout),
         };
