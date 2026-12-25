@@ -23,7 +23,7 @@ use std::{
     time::Instant,
 };
 
-use asyncband::mpsc::UnboundedReceiver;
+use asyncband::{mpsc::UnboundedReceiver, mutex::Mutex};
 #[cfg(feature = "tracing")]
 use fastrace::prelude::*;
 use foyer_common::{
@@ -42,7 +42,7 @@ use futures_util::{
 use itertools::Itertools;
 
 use super::{
-    flusher::{Flusher, InvalidStats, Submission, WriteEntry},
+    flusher::{Flusher, FlusherTask, InvalidStats, Submission, WriteEntry},
     indexer::Indexer,
     recover::RecoverRunner,
 };
@@ -418,8 +418,9 @@ where
         .await?;
 
         let io_buffer_size = self.buffer_pool_size / self.flushers;
+        let mut flusher_tasks = Vec::with_capacity(flushers.len());
         for (flusher, rx) in flushers.iter().zip(rxs) {
-            flusher.run(
+            flusher_tasks.push(flusher.run(
                 rx,
                 block_size,
                 io_buffer_size,
@@ -432,7 +433,7 @@ where
                 &runtime,
                 #[cfg(any(test, feature = "test_utils"))]
                 self.flush_switch.clone(),
-            )?;
+            ));
         }
 
         let admission_filter = self.admission_filter.with_condition(IoThrottle);
@@ -446,6 +447,7 @@ where
             indexer,
             block_manager,
             flushers,
+            flusher_tasks: Mutex::new(flusher_tasks),
             remaining_write_bytes: Arc::new(AtomicUsize::new(submit_queue_size_threshold)),
             sequence,
             _spawner: runtime,
@@ -520,6 +522,7 @@ where
     block_manager: BlockManager,
 
     flushers: Vec<Flusher<K, V, P>>,
+    flusher_tasks: Mutex<Vec<FlusherTask>>,
 
     remaining_write_bytes: Arc<AtomicUsize>,
 
@@ -569,9 +572,23 @@ where
     fn close(&self) -> BoxFuture<'static, Result<()>> {
         let this = self.clone();
         async move {
+            let mut tasks = this.inner.flusher_tasks.lock().await;
+            if tasks.is_empty() {
+                this.inner.block_manager.wait_reclaim().await;
+                return Ok(());
+            }
             this.inner.active.store(false, Ordering::Relaxed);
             this.wait().await;
-            Ok(())
+            for task in tasks.iter_mut() {
+                task.shutdown();
+            }
+            let mut result = Ok(());
+            while let Some(task) = tasks.last_mut() {
+                result = result.and((&mut task.join).await);
+                tasks.pop();
+            }
+            this.inner.block_manager.wait_reclaim().await;
+            result
         }
         .boxed()
     }
@@ -1137,6 +1154,28 @@ mod tests {
     ) {
         let estimated_size = EntrySerializer::estimated_size(entry.key(), entry.value());
         store.enqueue(entry.piece().into(), estimated_size);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_close_releases_device_files_after_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let open_files = || {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .filter(|target| target.starts_with(&path))
+                .count()
+        };
+
+        let store = engine_for_test(&path).await;
+        assert!(open_files() > 0);
+        enqueue(&store, cache_for_test().insert(1, vec![1; KB]));
+
+        store.close().await.unwrap();
+        drop(store);
+        assert_eq!(open_files(), 0, "closed cache still holds device files");
     }
 
     #[test_log::test(tokio::test)]

@@ -349,6 +349,9 @@ where
     S: HashBuilder + Debug,
 {
     fn drop(&mut self) {
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
         let name = self.name.clone();
         let closed = self.closed.clone();
         let memory = self.memory.clone();
@@ -1120,6 +1123,36 @@ mod tests {
         assert!(hybrid.storage().is_enabled());
         assert!(hybrid.is_hybrid());
         hybrid.close().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_close_releases_file_device_after_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("cache");
+        let file_is_open = || {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .any(|target| target == path)
+        };
+
+        let device = FileDeviceBuilder::new(&path).with_capacity(4 * MB).build().unwrap();
+        let hybrid = HybridCacheBuilder::new()
+            .with_flush_on_close(true)
+            .memory(MB)
+            .storage()
+            .with_io_engine_config(PsyncIoEngineConfig::new())
+            .with_engine_config(BlockEngineConfig::new(device).with_block_size(MB))
+            .build()
+            .await
+            .unwrap();
+        drop(hybrid.insert(1u64, 1u64));
+        assert!(file_is_open());
+
+        hybrid.close().await.unwrap();
+        drop(hybrid);
+        assert!(!file_is_open(), "closed cache still holds its device file");
     }
 
     #[test_log::test(tokio::test)]
