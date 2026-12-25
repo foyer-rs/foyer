@@ -161,13 +161,14 @@ impl Code for Vec<u8> {
         writer.write_all(self).map_err(Error::io_error)
     }
 
-    #[expect(clippy::uninit_vec)]
     fn decode(reader: &mut impl std::io::Read) -> Result<Self>
     where
         Self: Sized,
     {
         let len = usize::decode(reader)?;
-        let mut v = Vec::with_capacity(len);
+        let mut v = Vec::new();
+        v.try_reserve_exact(len)
+            .map_err(|e| Error::new(crate::error::ErrorKind::Parse, "invalid length").with_source(e))?;
         unsafe {
             v.set_len(len);
         }
@@ -187,13 +188,14 @@ impl Code for String {
         writer.write_all(self.as_bytes()).map_err(Error::io_error)
     }
 
-    #[expect(clippy::uninit_vec)]
     fn decode(reader: &mut impl std::io::Read) -> Result<Self>
     where
         Self: Sized,
     {
         let len = usize::decode(reader)?;
-        let mut v = Vec::with_capacity(len);
+        let mut v = Vec::new();
+        v.try_reserve_exact(len)
+            .map_err(|e| Error::new(crate::error::ErrorKind::Parse, "invalid length").with_source(e))?;
         unsafe { v.set_len(len) };
         reader.read_exact(&mut v).map_err(Error::io_error)?;
         String::from_utf8(v)
@@ -212,13 +214,14 @@ impl Code for bytes::Bytes {
         writer.write_all(self).map_err(Error::io_error)
     }
 
-    #[expect(clippy::uninit_vec)]
     fn decode(reader: &mut impl std::io::Read) -> Result<Self>
     where
         Self: Sized,
     {
         let len = usize::decode(reader)?;
-        let mut v = Vec::with_capacity(len);
+        let mut v = Vec::new();
+        v.try_reserve_exact(len)
+            .map_err(|e| Error::new(crate::error::ErrorKind::Parse, "invalid length").with_source(e))?;
         unsafe { v.set_len(len) };
         reader.read_exact(&mut v).map_err(Error::io_error)?;
         Ok(bytes::Bytes::from(v))
@@ -313,6 +316,14 @@ mod tests {
             a.encode(&mut buf.as_mut_slice()).unwrap();
             let b = Vec::<u8>::decode(&mut buf.as_slice()).unwrap();
             assert_eq!(a, b);
+        }
+
+        #[test]
+        fn test_decode_invalid_len() {
+            let buf = u64::MAX.to_le_bytes();
+            assert!(Vec::<u8>::decode(&mut buf.as_slice()).is_err());
+            assert!(String::decode(&mut buf.as_slice()).is_err());
+            assert!(bytes::Bytes::decode(&mut buf.as_slice()).is_err());
         }
     }
 }
