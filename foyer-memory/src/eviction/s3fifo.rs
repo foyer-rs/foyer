@@ -227,7 +227,7 @@ where
 
     fn update(&mut self, capacity: usize, config: Option<&Self::Config>) -> Result<()> {
         if let Some(config) = config {
-            if config.small_queue_capacity_ratio > 0.0 && config.small_queue_capacity_ratio < 1.0 {
+            if config.small_queue_capacity_ratio <= 0.0 || config.small_queue_capacity_ratio >= 1.0 {
                 return Err(
                     Error::new(ErrorKind::Config, "update S3-FIFO config failed").with_context(
                         "reason",
@@ -481,5 +481,24 @@ mod tests {
 
         s3fifo.clear();
         assert_ptr_vec_vec_eq(s3fifo.dump(), vec![vec![], vec![]]);
+    }
+
+    #[test]
+    fn test_s3fifo_update_config() {
+        let mut s3fifo = TestS3Fifo::new(100, &S3FifoConfig::default());
+
+        let valid = S3FifoConfig {
+            small_queue_capacity_ratio: 0.5,
+            ..Default::default()
+        };
+        s3fifo.update(100, Some(&valid)).unwrap();
+        assert_eq!(s3fifo.small_weight_capacity, 50);
+
+        let invalid = S3FifoConfig {
+            small_queue_capacity_ratio: 1.5,
+            ..Default::default()
+        };
+        assert!(s3fifo.update(100, Some(&invalid)).is_err());
+        assert_eq!(s3fifo.small_weight_capacity, 50);
     }
 }
