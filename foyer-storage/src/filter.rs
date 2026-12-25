@@ -86,7 +86,7 @@ impl StorageFilter {
 
 pub mod conditions {
 
-    use std::ops::{Bound, Range, RangeBounds};
+    use std::ops::{Bound, RangeBounds};
 
     pub use super::*;
 
@@ -127,23 +127,15 @@ pub mod conditions {
     /// A condition that checks if the estimated size is within a specified range.
     #[derive(Debug)]
     pub struct EstimatedSize {
-        range: Range<usize>,
+        range: (Bound<usize>, Bound<usize>),
     }
 
     impl EstimatedSize {
         /// Create a new `EstimatedSize` condition with a specified range.
         pub fn new<R: RangeBounds<usize>>(range: R) -> Self {
-            let start = match range.start_bound() {
-                Bound::Included(v) => *v,
-                Bound::Excluded(v) => *v + 1,
-                Bound::Unbounded => 0,
-            };
-            let end = match range.end_bound() {
-                Bound::Included(v) => *v + 1,
-                Bound::Excluded(v) => *v,
-                Bound::Unbounded => usize::MAX,
-            };
-            Self { range: start..end }
+            Self {
+                range: (range.start_bound().cloned(), range.end_bound().cloned()),
+            }
         }
     }
 
@@ -170,5 +162,15 @@ mod tests {
         assert_eq!(condition.filter(&statistics, 0, 15), StorageFilterResult::Admit);
         assert_eq!(condition.filter(&statistics, 0, 5), StorageFilterResult::Reject);
         assert_eq!(condition.filter(&statistics, 0, 20), StorageFilterResult::Reject);
+    }
+
+    #[test]
+    fn test_estimated_size_condition_max_bound() {
+        let statistics = Arc::new(Statistics::new(Throttle::default()));
+        let condition = EstimatedSize::new(10..=usize::MAX);
+        assert_eq!(condition.filter(&statistics, 0, 15), StorageFilterResult::Admit);
+        assert_eq!(condition.filter(&statistics, 0, usize::MAX), StorageFilterResult::Admit);
+        let condition = EstimatedSize::new(10..);
+        assert_eq!(condition.filter(&statistics, 0, usize::MAX), StorageFilterResult::Admit);
     }
 }
