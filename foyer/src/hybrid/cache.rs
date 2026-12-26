@@ -91,9 +91,24 @@ macro_rules! try_cancel {
     ($span:expr, $threshold:expr) => {};
 }
 
-/// Entry properties for in-memory only cache.
+#[derive(Debug, Default)]
+enum StorageAdmission {
+    #[default]
+    Filter,
+    Writer(AtomicBool),
+}
+
+impl Clone for StorageAdmission {
+    fn clone(&self) -> Self {
+        // Reusing properties for a new insertion requires a fresh admission decision.
+        Self::Filter
+    }
+}
+
+/// Entry properties for the hybrid cache.
 #[derive(Debug, Clone, Default)]
 pub struct HybridCacheProperties {
+    admission: StorageAdmission,
     phantom: bool,
     hint: Hint,
     location: Location,
@@ -101,13 +116,10 @@ pub struct HybridCacheProperties {
 }
 
 impl HybridCacheProperties {
-    fn with_phantom(mut self, phantom: bool) -> Self {
-        self.phantom = phantom;
+    pub(super) fn with_storage_admission(mut self) -> Self {
+        self.phantom = true;
+        self.admission = StorageAdmission::Writer(AtomicBool::new(false));
         self
-    }
-
-    fn phantom(&self) -> bool {
-        self.phantom
     }
 
     /// Set entry hint.
@@ -139,12 +151,13 @@ impl HybridCacheProperties {
 }
 
 impl Properties for HybridCacheProperties {
-    fn with_phantom(self, phantom: bool) -> Self {
-        self.with_phantom(phantom)
+    fn with_phantom(mut self, phantom: bool) -> Self {
+        self.phantom = phantom;
+        self
     }
 
     fn phantom(&self) -> Option<bool> {
-        Some(self.phantom())
+        Some(self.phantom)
     }
 
     fn with_hint(self, hint: Hint) -> Self {
@@ -212,6 +225,16 @@ where
     pub fn new(store: Store<K, V, S, HybridCacheProperties>) -> Self {
         Self { store }
     }
+
+    fn enqueue(store: &Store<K, V, S, HybridCacheProperties>, piece: Piece<K, V, HybridCacheProperties>) {
+        let StorageAdmission::Writer(submitted) = &piece.properties().admission else {
+            return store.enqueue(piece, false);
+        };
+        // A keeper hit can return the same writer piece to the pipe.
+        if !submitted.swap(true, Ordering::Relaxed) {
+            store.enqueue(piece, true);
+        }
+    }
 }
 
 impl<K, V, S> Pipe for HybridCachePipe<K, V, S>
@@ -233,7 +256,7 @@ where
             Location::InMem => return,
             Location::Default | Location::OnDisk => {}
         }
-        self.store.enqueue(piece, false);
+        Self::enqueue(&self.store, piece);
     }
 
     fn flush(
@@ -555,7 +578,7 @@ where
         let entry = self.inner.memory.insert_with_properties(key, value, properties);
         if self.inner.policy == HybridCachePolicy::WriteOnInsertion && entry.properties().location() != Location::InMem
         {
-            self.inner.storage.enqueue(entry.piece(), false);
+            HybridCachePipe::enqueue(&self.inner.storage, entry.piece());
         }
 
         self.inner.metrics.hybrid_insert.increase(1);
@@ -988,7 +1011,7 @@ where
             && this.store.is_enabled()
             && !this.ctx.throttled.load(Ordering::Relaxed)
         {
-            this.store.enqueue(entry.piece(), false);
+            HybridCachePipe::enqueue(this.store, entry.piece());
         }
 
         match res.as_ref() {
@@ -1158,15 +1181,48 @@ mod tests {
     }
 
     #[test_log::test(tokio::test)]
+    async fn test_pending_writer_read_preserves_newer_value() {
+        for policy in [HybridCachePolicy::WriteOnEviction, HybridCachePolicy::WriteOnInsertion] {
+            let dir = tempfile::tempdir().unwrap();
+            let flush = Switch::default();
+            let filter = StorageFilter::new().with_condition(RejectAll);
+            let hybrid = open_with(
+                dir.path(),
+                |b| b.with_policy(policy),
+                |b| b.with_flush_switch(flush.clone()).with_admission_filter(filter),
+            )
+            .await;
+
+            flush.on();
+            drop(hybrid.storage_writer(1).force().insert(vec![1; KB]).unwrap());
+            let old = hybrid
+                .get_or_fetch(&1, || async { Ok::<_, Error>(vec![]) })
+                .await
+                .unwrap();
+            flush.off();
+            assert_eq!(old.value(), &vec![1; KB]);
+            hybrid.storage().wait().await;
+            assert_eq!(hybrid.storage().load(&1).await.unwrap().kv(), Some((1, vec![1; KB])));
+
+            // Releasing the old keeper hit must not write the first value back.
+            drop(hybrid.storage_writer(1).force().insert(vec![2; KB]).unwrap());
+            hybrid.storage().wait().await;
+            drop(old);
+            hybrid.storage().wait().await;
+            assert_eq!(hybrid.storage().load(&1).await.unwrap().kv(), Some((1, vec![2; KB])));
+            hybrid.close().await.unwrap();
+        }
+    }
+
+    #[test_log::test(tokio::test)]
     async fn test_hybrid_cache_writer() {
         let dir = tempfile::tempdir().unwrap();
 
-        let hybrid = open_with(
-            dir.path(),
-            |b| b,
-            |b| b.with_admission_filter(StorageFilter::new().with_condition(Biased::new([1, 2, 3, 4]))),
-        )
-        .await;
+        let recorder = Recorder::default();
+        let filter = StorageFilter::new()
+            .with_condition(recorder.admission())
+            .with_condition(Biased::new([1, 2, 3, 4]));
+        let hybrid = open_with(dir.path(), |b| b, |b| b.with_admission_filter(filter)).await;
 
         let e1 = hybrid.writer(1).insert(vec![1; 7 * KB]);
         let e2 = hybrid
@@ -1176,7 +1232,9 @@ mod tests {
         assert_eq!(e1.value(), &vec![1; 7 * KB]);
         assert_eq!(e2.value(), &vec![2; 7 * KB]);
 
-        let e3 = hybrid.writer(3).storage().insert(vec![3; 7 * KB]).unwrap();
+        let mut writer = hybrid.writer(3).storage();
+        assert!(writer.filter(7 * KB).is_admitted());
+        let e3 = writer.insert(vec![3; 7 * KB]).unwrap();
         let e4 = hybrid
             .writer(4)
             .insert_with_properties(vec![4; 7 * KB], HybridCacheProperties::default());
@@ -1189,6 +1247,22 @@ mod tests {
 
         let e5 = hybrid.writer(5).storage().force().insert(vec![5; 7 * KB]).unwrap();
         assert_eq!(e5.value(), &vec![5; 7 * KB]);
+
+        // A separate insert must not inherit the writer's admission decision.
+        let properties = e5.properties().clone().with_location(Location::OnDisk);
+        drop((e3, e5));
+        hybrid.insert_with_properties(6, vec![6; KB], properties);
+        hybrid.storage().wait().await;
+        assert_eq!(
+            recorder.dump(),
+            vec![Record::Admit(3), Record::Admit(5), Record::Admit(6)]
+        );
+        for key in [3, 5] {
+            assert!(!hybrid.memory().contains(&key));
+            let (_, value, _) = hybrid.storage().load(&key).await.unwrap().entry().unwrap();
+            assert_eq!(value, vec![key as u8; 7 * KB]);
+        }
+        assert!(hybrid.storage().load(&6).await.unwrap().is_miss());
     }
 
     #[test_log::test(tokio::test)]

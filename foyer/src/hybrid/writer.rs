@@ -17,10 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use foyer_common::{
-    code::{DefaultHasher, HashBuilder, StorageKey, StorageValue},
-    properties::Properties,
-};
+use foyer_common::code::{DefaultHasher, HashBuilder, StorageKey, StorageValue};
 use foyer_storage::StorageFilterResult;
 
 use crate::{HybridCache, HybridCacheEntry, HybridCacheProperties};
@@ -120,9 +117,9 @@ where
         }
     }
 
-    /// Force the disk cache to admit the writer.
+    /// Bypass the disk cache admission filter for this insertion.
     ///
-    /// Note: There is still chance that the entry is ignored because of the storage engine buffer full.
+    /// The storage engine can still drop the entry if its write buffer is full.
     pub fn force(mut self) -> Self {
         self.force = true;
         self
@@ -141,7 +138,7 @@ where
 
         let entry = self
             .hybrid
-            .insert_with_properties(self.key, value, properties.with_phantom(true));
+            .insert_with_properties(self.key, value, properties.with_storage_admission());
         self.hybrid.metrics().hybrid_insert.increase(1);
         self.hybrid
             .metrics()
