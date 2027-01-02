@@ -321,6 +321,10 @@ where
         }
 
         self.entries = 0;
+        let usage = std::mem::take(&mut self.usage);
+        if usage > 0 {
+            self.metrics.memory_usage.decrease(usage as _);
+        }
         if count > 0 {
             self.metrics.memory_entries.decrease(count);
             self.metrics.memory_remove.increase(count);
@@ -1704,6 +1708,27 @@ mod tests {
         assert_eq!(fifo.get(&1).unwrap().value(), &1);
         assert_eq!(fifo.get(&2).unwrap().value(), &2);
         assert!(fifo.get(&42).is_none());
+    }
+
+    #[test]
+    fn test_clear_resets_usage() {
+        let fifo = fifo_cache_for_test();
+        for i in 0..fifo.capacity() as u64 {
+            fifo.insert(i, i);
+        }
+        assert_eq!(fifo.usage(), fifo.capacity());
+
+        fifo.clear();
+        assert_eq!(fifo.usage(), 0);
+        assert_eq!(fifo.entries(), 0);
+
+        // A cleared cache starts from nothing, so it holds a full capacity again
+        // instead of evicting against the usage of the entries that are gone.
+        for i in 0..fifo.capacity() as u64 {
+            fifo.insert(i, i);
+        }
+        assert_eq!(fifo.usage(), fifo.capacity());
+        assert_eq!(fifo.entries(), fifo.capacity());
     }
 
     #[test]
